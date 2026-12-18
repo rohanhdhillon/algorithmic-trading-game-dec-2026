@@ -1,0 +1,114 @@
+# Algorithmic Trading Game — December 2026
+
+An original quantitative-trading practice challenge. Designed to exercise the skills relevant to a Jane Street QT internship, **not** an official or reconstructed Jane Street game. No live trading, external data, API keys, or third-party Python packages are required.
+
+## Start playing
+
+Requires Python 3.10 or newer. From the repository root:
+
+```bash
+python3 run.py --strategy my_strategy --seed 42
+python3 benchmark.py --compare baseline my_strategy adaptive --seeds 30
+python3 run.py --strategy my_strategy --seed 42 --trace results/episode.csv
+python3 -m unittest discover -s tests -v
+```
+
+Edit `strategies/my_strategy.py` (or create another module in `strategies/`). Each module exports a `Strategy` class with a no-argument constructor and an `on_tick(state)` method. A fresh instance is created per episode. You can use arbitrary Python algorithms and add your own dependencies if needed.
+
+## The challenge
+
+You trade one cash-settled instrument over 1,000 decision rounds. It has an unobserved fundamental price that changes over time. You receive a noisy reference price, a scalar signal, a four-level limit order book on each side, and previous-round trades. Some opposing traders are better informed than you; others are liquidity traders. Their mix, volatility, price dynamics and the reliability of the signal change without warning. Infer what is useful, decide when to quote or take liquidity, and manage exposure.
+
+### Timeline and exchange rules
+
+1. Observe the current public book, reference, signal, previous-round trades and your previous fills, cash and inventory.
+2. Submit up to eight limit orders, each for 1–50 units. Prices are positive integer ticks. Crossing orders execute against available opposite-side depth, at the resting order's price. Any unfilled remainder rests.
+3. The hidden value evolves and external marketable orders arrive. Matching is price-time priority; competing orders already at your price have priority. A price-improving order can move ahead of the existing queue. Partial fills are possible. Self-trading is prevented by cancelling the incoming remainder.
+4. All remaining orders expire; the next round begins with a fresh exogenous book. You cannot cancel mid-round or retain queue position across rounds.
+5. At the end, inventory settles at the final fundamental value, without a liquidation fee. This is an explicit game mechanic, not a model of live market liquidation.
+
+Position limit: ±60 units. Orders are clipped to available capacity, conservatively accounting for outstanding same-side orders. Invalid order formats raise an exception. Maker fee: 0 ticks per unit. Taker fee: 1 tick per unit. Cash can be negative; the inventory limit is the exposure constraint. All prices, cash, P&L and scores are in price-tick units, not dollars.
+
+### Public strategy API
+
+```python
+from simulator.api import Order, State
+
+class Strategy:
+    def __init__(self):
+        self.history = []
+
+    def on_tick(self, s: State):
+        self.history.append((s.mid, s.signal))
+        center = s.mid - 0.15 * s.inventory
+        return [Order('buy', round(center - 4), 5),
+                Order('sell', round(center + 4), 5)]
+```
+
+| Field | Meaning |
+|---|---|
+| `s.step`, `s.horizon` | Zero-based round index and total rounds |
+| `s.bids`, `s.asks` | Tuples of `Level(price, size)`, best price first |
+| `s.mid` | Midpoint of the best displayed bid and ask |
+| `s.signal` | Noisy scalar observation; infer its usefulness online |
+| `s.reference` | Noisy external reference price |
+| `s.trades` | Prior-round public prints: `Trade(side, price, size)`; side is aggressor side |
+| `s.fills` | Prior-round own fills: `Fill(side, price, size, maker)`; side is your side |
+| `s.inventory`, `s.cash` | Your current position and cash balance |
+| `s.position_limit` | Absolute inventory cap |
+| `s.maker_fee`, `s.taker_fee` | Fees in ticks per unit |
+
+No future information or fundamental values are supplied to the strategy. The optional trace is a **post-run** diagnostic and contains marked equity, which uses hidden value; do not feed it into a live strategy.
+
+## Scoring and evaluation
+
+For inventory `q_t` and final marked P&L, the primary score is:
+
+```
+score = terminal_pnl - 0.003 * sum(q_t**2 for all rounds t)
+```
+
+Terminal P&L includes trading fees and cash settlement. The inventory charge penalizes sustained risk even when it happens to pay off. Additional metrics include RMS and peak inventory, max mark-to-fundamental drawdown, terminal inventory, maker/taker volume, submitted-volume fill rate, rejected volume and volume-weighted maker markout at the end of the fifth round counting the execution round (truncated near settlement). A negative maker markout indicates adverse selection net of the quoted price, before fees.
+
+Benchmark multiple algorithms on the same market tapes. The exogenous shocks, book refreshes and incoming orders are pre-generated by seed, so different strategies see the same underlying market, although realized trades differ. The paired score differences and their standard errors help distinguish improvements from luck.
+
+```bash
+# Development: tune on seeds 0–99
+python3 benchmark.py --compare baseline my_strategy adaptive --seeds 100
+
+# Final evaluation: separate seeds; avoid repeated tuning against them
+python3 benchmark.py --compare baseline my_strategy adaptive --holdout --seeds 100 --csv results/holdout.csv
+```
+
+The `flat` strategy never trades and scores zero. `baseline` uses inventory-skewed market making without the predictive signal. `adaptive` uses an online signal regression, order flow and volatility-aware quotes. To preserve the challenge, implement your own strategy before reading `strategies/adaptive.py` or `simulator/market.py`.
+
+### Development benchmark (verified, seeds 0–29, 1,000 rounds)
+
+| Strategy | Mean score | Mean P&L | Mean max drawdown |
+|---|---:|---:|---:|
+| Flat | 0 | 0 | 0 |
+| Baseline | 27,876 | 28,094 | 2,421 |
+| Adaptive | 29,196 | 29,435 | 1,965 |
+
+Suggested practice goals (not verified internship standards): first beat the baseline on paired seeds; then beat adaptive on a fresh 100-seed benchmark with a positive paired improvement greater than twice its standard error. As a stretch, aim for a mean score above 33,000 without materially increasing drawdown. The stretch target is a proposed challenge, not a demonstrated ceiling.
+
+## Suggested practice session
+
+Spend 15 minutes exploring the public API and traces, 45 minutes designing a strategy, and 30 minutes testing and iterating. Consider fair-value inference, online estimation under changing regimes, the conditional value of a fill, inventory-dependent reservation prices, queue priority, and when taking liquidity is worthwhile. Evaluate with new seeds rather than fitting a single episode.
+
+## Repository layout
+
+```
+simulator/api.py       public strategy interface
+simulator/market.py    hidden market generator (spoilers)
+simulator/exchange.py  matching, fees, and risk checks
+simulator/engine.py    episode runner and scoring
+strategies/            starter, baseline, adaptive, and flat strategies
+run.py                 single-episode CLI and trace export
+benchmark.py           paired-seed benchmark and CSV export
+tests/                 deterministic exchange and simulation tests
+```
+
+## Scope and limitations
+
+This is a local, open-source practice environment, not a secure contest grader: strategies can inspect simulator code if you choose to cheat. There is no persistent order book across rounds, network latency, strategic opponent adaptation, or permanent price impact from your trades. The simplified matching model is intentional, so most of your time can be spent on statistical inference and trading decisions rather than exchange infrastructure. No claims are made about the actual difficulty or format of any employer's private internship exercises.

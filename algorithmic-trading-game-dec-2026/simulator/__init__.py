@@ -1,0 +1,1 @@
+"""Algorithmic trading practice simulator."""
